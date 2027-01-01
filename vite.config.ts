@@ -6,6 +6,12 @@ import react from '@vitejs/plugin-react';
 export default defineConfig({
   plugins: [react()],
   base: './',
+  server: {
+    allowedHosts: ['.e2b.app'],
+  },
+  preview: {
+    allowedHosts: ['.e2b.app'],
+  },
   build: {
     target: 'es2020',
     chunkSizeWarningLimit: 1200,
