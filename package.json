@@ -1,0 +1,33 @@
+{
+  "name": "epub-audiobook",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "description": "Convertitore EPUB → Audiolibro (MP3/M4B) completamente nel browser: ElevenLabs o OpenRouter (BYOK), nessun server, chiavi API solo in locale.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit -p tsconfig.json && vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "make:test-epub": "tsx scripts/make-test-epub.ts",
+    "test": "tsx scripts/test-mp3.ts && tsx scripts/test-epub.ts && tsx scripts/test-m4b.ts"
+  },
+  "dependencies": {
+    "@ffmpeg/ffmpeg": "^0.13.0",
+    "fast-xml-parser": "^4.5.3",
+    "idb-keyval": "^6.3.0",
+    "jszip": "^3.10.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@ffmpeg/core": "^0.13.0",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "linkedom": "^0.18.9",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.2.1"
+  }
+}
