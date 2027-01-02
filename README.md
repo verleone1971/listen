@@ -7,6 +7,7 @@ A browser-based tool for turning EPUB ebooks into audiobooks. All processing hap
 - Parse EPUB files, detect chapters, and clean up the text for reading aloud
 - Split long chapters into manageable chunks for synthesis
 - Export individual MP3 chapters or a single M4B audiobook with chapter markers
+- Use several API keys for a provider with daily limits: requests rotate across keys, and generation resumes from saved chunks after an interruption
 - Keep settings and credentials stored locally on your device
 
 ## Getting started
