@@ -136,6 +136,28 @@ export async function getJobM4b(jobId: string): Promise<Blob | undefined> {
   return await get(`m4b:${jobId}`, store);
 }
 
+// --- Contatore giornaliero richieste OpenRouter (per impronta di chiave) ---
+
+export interface OpenRouterUsage {
+  day: string; // giorno UTC YYYY-MM-DD
+  counts: Record<string, number>; // fingerprint chiave -> richieste effettuate oggi
+}
+
+const OR_USAGE_KEY = 'orusage:daily';
+
+export function utcDay(date = new Date()): string {
+  return date.toISOString().slice(0, 10);
+}
+
+export async function getOpenRouterUsage(): Promise<OpenRouterUsage> {
+  const stored = await get(OR_USAGE_KEY, store) as OpenRouterUsage | undefined;
+  return { day: stored?.day || utcDay(), counts: stored?.counts || {} };
+}
+
+export async function saveOpenRouterUsage(usage: OpenRouterUsage): Promise<void> {
+  await set(OR_USAGE_KEY, usage, store);
+}
+
 // --- Spazio usato ---
 
 export async function storageEstimate(): Promise<string> {

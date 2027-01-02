@@ -1,12 +1,16 @@
 // Job runner client-side: sostituisce il JobManager del server.
-// - sintesi sequenziale blocco per blocco con retry/backoff (stessa politica
-//   del server: 429 ElevenLabs ritentato, 429 OpenRouter no)
+// - sintesi sequenziale blocco per blocco: ElevenLabs con retry/backoff,
+//   OpenRouter con rotazione fra più chiavi (max 50 richieste/chiave/giorno,
+//   reset a mezzanotte UTC, skip alla chiave successiva in caso di errore)
 // - ogni blocco generato viene salvato in IndexedDB → il job sopravvive a
 //   chiusura/ricarica della pagina e può essere ripreso
 // - a fine capitolo: concatenazione MP3 pulita + tag ID3v2.3 + durata esatta
 
 import type { ChapterJob, SynthesisJob, TtsProvider, VoiceSettings } from './types';
 import { synthesize, TtsError } from './providers';
+import * as keyStore from './keys';
+import { synthesizeOpenRouter } from './openRouterPool';
+import { InterruptedError } from './errors';
 import { splitTextIntoChunks } from './chunker';
 import { concatMp3, mp3DurationSec, tagMp3 } from './mp3';
 import { base64ToDataUrl } from './epub';
@@ -49,12 +53,7 @@ export async function resumeJob(jobId: string, getApiKey: GetApiKey): Promise<Sy
 
 const MAX_CHARS_PER_CHUNK = 2500;
 
-export class InterruptedError extends Error {
-  constructor() {
-    super("Interrotto dall'utente.");
-    this.name = 'InterruptedError';
-  }
-}
+export { InterruptedError };
 
 interface RunControl {
   pauseRequested: boolean;
@@ -127,17 +126,25 @@ class JobRunner {
     if (!stored) return;
     const job = stored.job;
 
-    const apiKey = getApiKey(job.provider);
-    if (!apiKey) {
+    // OpenRouter: la chiave viene scelta dal pool a ogni richiesta (rotazione).
+    // ElevenLabs: chiave singola.
+    const elevenKey = job.provider === 'openrouter' ? undefined : getApiKey(job.provider);
+    const hasKey = job.provider === 'openrouter'
+      ? keyStore.getKeys('openrouter').length > 0
+      : !!elevenKey;
+    if (!hasKey) {
       job.status = 'error';
       job.error = job.provider === 'openrouter'
-        ? 'API key OpenRouter mancante. Inseriscila nella sezione "Provider e chiavi API".'
+        ? 'Nessuna API key OpenRouter disponibile. Aggiungila nella sezione "Provider e chiavi API".'
         : 'API key ElevenLabs mancante. Inseriscila nella sezione "Provider e chiavi API".';
       job.updatedAt = new Date().toISOString();
       await this.persist(stored);
       this.emit(job);
       return;
     }
+    const apiKey = elevenKey ?? '';
+    // Chiavi OpenRouter escluse per il resto di questa esecuzione (errore → skip alla successiva).
+    const failedKeys = new Set<string>();
 
     let voiceRef: Blob | undefined;
     let voiceRefMime: string | undefined;
@@ -187,6 +194,7 @@ class JobRunner {
           voiceRef,
           voiceRefMime,
           control,
+          failedKeys,
         });
 
         if (control.cancelRequested) { await this.markCanceled(stored); return; }
@@ -238,8 +246,9 @@ class JobRunner {
     voiceRef?: Blob;
     voiceRefMime?: string;
     control: RunControl;
+    failedKeys: Set<string>;
   }): Promise<void> {
-    const { stored, chJob, chapterData, apiKey, voiceRef, voiceRefMime, control } = params;
+    const { stored, chJob, chapterData, apiKey, voiceRef, voiceRefMime, control, failedKeys } = params;
     const job = stored.job;
 
     chJob.status = 'running';
@@ -294,7 +303,7 @@ class JobRunner {
       const partBlobs: Uint8Array[] = [];
       for (let p = 0; p < parts.length; p++) {
         if (control.cancelRequested || control.pauseRequested) return;
-        const blob = await synthesizeWithRetry({
+        const blob = await synthesizeWithRetry(failedKeys, {
           provider: job.provider,
           apiKey,
           voiceId: job.voiceId,
@@ -404,6 +413,7 @@ class JobRunner {
 // ---------------------------------------------------------------------------
 
 async function synthesizeWithRetry(
+  failedKeys: Set<string>,
   params: {
     provider: TtsProvider;
     apiKey: string;
@@ -420,6 +430,14 @@ async function synthesizeWithRetry(
   },
   control: RunControl,
 ): Promise<Blob> {
+  if (params.provider === 'openrouter') {
+    // Una richiesta per blocco: il pool sceglie la chiave, conta la richiesta
+    // e in caso di errore passa alla chiave successiva (niente retry sulla stessa).
+    const { provider: _p, apiKey: _k, ...rest } = params;
+    void _p; void _k;
+    return await synthesizeOpenRouter(rest, failedKeys, () => control.cancelRequested || control.pauseRequested);
+  }
+
   const maxAttempts = 5;
   let lastErr: unknown;
 
@@ -436,9 +454,7 @@ async function synthesizeWithRetry(
         // Non ritentare errori definitivi
         if ([400, 401, 402, 403, 404].includes(err.status)) throw err;
         if (err.status === 429) {
-          // OpenRouter free: il limite è giornaliero → non consumare richieste;
           // ElevenLabs: rate limit temporaneo → riprova con backoff
-          if (params.provider === 'openrouter') throw err;
           const delay = Math.min(60000, 2000 * Math.pow(2, attempt - 1));
           await sleep(delay, control);
           if (control.cancelRequested || control.pauseRequested) throw new InterruptedError();

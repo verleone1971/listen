@@ -14,6 +14,12 @@ import * as keyStore from './lib/keys';
 import * as db from './lib/storage';
 import type { StoredJob } from './lib/storage';
 import { jobRunner, resumeJob } from './lib/jobRunner';
+import {
+  getOpenRouterKeyStatuses,
+  OPENROUTER_DAILY_LIMIT,
+  synthesizeOpenRouter,
+  type OpenRouterKeyStatus,
+} from './lib/openRouterPool';
 import { buildZip, slugify } from './lib/zip';
 import { buildM4b, type FfmpegProgress } from './lib/m4b';
 import { PasswordGate } from './gate/PasswordGate';
@@ -46,7 +52,9 @@ export function App() {
 function MainApp({ onLock }: { onLock: () => void }) {
   // --- chiavi API (solo storage locale) ---
   const [hasElevenKey, setHasElevenKey] = useState(false);
-  const [hasOpenRouterKey, setHasOpenRouterKey] = useState(false);
+  const [orKeys, setOrKeys] = useState<OpenRouterKeyStatus[]>([]);
+  const hasOpenRouterKey = orKeys.length > 0;
+  const orRemainingTotal = orKeys.reduce((n, k) => n + k.remaining, 0);
   const [rememberKeys, setRememberKeys] = useState(true);
   const [elevenKeyInput, setElevenKeyInput] = useState('');
   const [openRouterKeyInput, setOpenRouterKeyInput] = useState('');
@@ -106,6 +114,19 @@ function MainApp({ onLock }: { onLock: () => void }) {
     return keyStore.getKey(provider === 'openrouter' ? 'openrouter' : 'elevenlabs');
   }, []);
 
+  const refreshOrKeys = useCallback(async () => {
+    try {
+      setOrKeys(await getOpenRouterKeyStatuses());
+    } catch { /* storage non disponibile: lascia lo stato precedente */ }
+  }, []);
+
+  // aggiorna i contatori giornalieri mentre la pagina è aperta (anche durante un job)
+  useEffect(() => {
+    void refreshOrKeys();
+    const id = window.setInterval(() => void refreshOrKeys(), 10000);
+    return () => window.clearInterval(id);
+  }, [refreshOrKeys]);
+
   const refreshStoredJobs = useCallback(async () => {
     const all = await db.listStoredJobs();
     setStoredJobs(all);
@@ -119,7 +140,6 @@ function MainApp({ onLock }: { onLock: () => void }) {
 
     const state = keyStore.loadKeyState();
     setHasElevenKey(!!state.elevenlabs);
-    setHasOpenRouterKey(!!state.openrouter);
     setRememberKeys(state.remember);
 
     void (async () => {
@@ -237,16 +257,39 @@ function MainApp({ onLock }: { onLock: () => void }) {
   };
 
   const saveOpenRouterKey = async () => {
+    const value = openRouterKeyInput.trim();
+    if (!value) {
+      setConfigNotice({ kind: 'error', text: 'Inserisci una API key OpenRouter da aggiungere.' });
+      return;
+    }
     setConfigBusy(true);
     setConfigNotice(null);
     try {
-      keyStore.setKey('openrouter', openRouterKeyInput || undefined, rememberKeys);
-      setHasOpenRouterKey(!!openRouterKeyInput.trim());
+      if (keyStore.getKeys('openrouter').includes(value)) {
+        setConfigNotice({ kind: 'error', text: 'Questa chiave OpenRouter è già presente.' });
+        return;
+      }
+      keyStore.addOpenRouterKey(value, rememberKeys);
       setOpenRouterKeyInput('');
+      await refreshOrKeys();
       setConfigNotice({
         kind: 'success',
-        text: openRouterKeyInput.trim() ? 'Chiave OpenRouter salvata in questo browser.' : 'Chiave OpenRouter rimossa.',
+        text: `Chiave OpenRouter aggiunta in questo browser. Chiavi configurate: ${keyStore.getKeys('openrouter').length}.`,
       });
+    } catch (err) {
+      setConfigNotice({ kind: 'error', text: errMsg(err) });
+    } finally {
+      setConfigBusy(false);
+    }
+  };
+
+  const deleteOpenRouterKey = async (key: string) => {
+    setConfigBusy(true);
+    setConfigNotice(null);
+    try {
+      keyStore.removeOpenRouterKey(key);
+      await refreshOrKeys();
+      setConfigNotice({ kind: 'success', text: 'Chiave OpenRouter rimossa.' });
     } catch (err) {
       setConfigNotice({ kind: 'error', text: errMsg(err) });
     } finally {
@@ -613,18 +656,27 @@ function MainApp({ onLock }: { onLock: () => void }) {
           voiceRefMime = ref.mimeType;
         }
       }
-      const blob = await synthesize({
-        provider: selectedProvider,
-        apiKey,
-        voiceReference,
-        voiceReferenceMimeType: voiceRefMime,
-        voiceReferenceTranscript: selectedProvider === 'openrouter' ? voiceRefTranscript || undefined : undefined,
-        text: PREVIEW_TEXT,
-        voiceId: selectedProvider === 'elevenlabs' ? selectedVoiceId : undefined,
-        modelId: selectedProvider === 'openrouter' ? OPENROUTER_DEFAULT_MODEL : selectedModelId,
-        outputFormat: selectedProvider === 'elevenlabs' ? 'mp3_44100_128' : undefined,
-        settings,
-      });
+      const blob = selectedProvider === 'openrouter'
+        ? await synthesizeOpenRouter({
+          voiceReference,
+          voiceReferenceMimeType: voiceRefMime,
+          voiceReferenceTranscript: voiceRefTranscript || undefined,
+          text: PREVIEW_TEXT,
+          modelId: OPENROUTER_DEFAULT_MODEL,
+          settings,
+        }, new Set(), () => false)
+        : await synthesize({
+          provider: selectedProvider,
+          apiKey,
+          voiceReference,
+          voiceReferenceMimeType: voiceRefMime,
+          text: PREVIEW_TEXT,
+          voiceId: selectedVoiceId,
+          modelId: selectedModelId,
+          outputFormat: 'mp3_44100_128',
+          settings,
+        });
+      void refreshOrKeys();
       const url = URL.createObjectURL(blob);
       if (previewAudioRef.current) {
         previewAudioRef.current.pause();
@@ -952,7 +1004,7 @@ function MainApp({ onLock }: { onLock: () => void }) {
           <div className="hero-badges">
             <span className={`badge ${providerKeyPresent ? 'ok' : 'warn'}`}>
               {selectedProvider === 'openrouter'
-                ? (hasOpenRouterKey ? 'OpenRouter configurato' : 'Chiave OpenRouter mancante')
+                ? (hasOpenRouterKey ? `OpenRouter · ${orKeys.length} chiave/i` : 'Chiave OpenRouter mancante')
                 : (hasElevenKey ? 'ElevenLabs configurato' : 'Chiave ElevenLabs mancante')}
             </span>
             <span className={`badge ${canWasm ? 'ok' : 'warn'}`}>
@@ -1017,15 +1069,33 @@ function MainApp({ onLock }: { onLock: () => void }) {
             </div>
             <div className="key-row">
               <label className="field-label">
-                Chiave OpenRouter {hasOpenRouterKey && <span className="muted">(salvata {keyStore.maskKey(keyStore.getKey('openrouter'))})</span>}
+                Chiavi OpenRouter {hasOpenRouterKey && <span className="muted">({orKeys.length} salvat{orKeys.length === 1 ? 'a' : 'e'})</span>}
               </label>
+              {orKeys.length > 0 && (
+                <ul className="key-list">
+                  {orKeys.map((k, i) => (
+                    <li key={k.fingerprint} className="key-item">
+                      <span className="grow">
+                        Chiave {i + 1} <span className="muted">{keyStore.maskKey(k.key)}</span> · oggi {k.used}/{OPENROUTER_DAILY_LIMIT} · residue {k.remaining}
+                      </span>
+                      <button className="btn small danger" onClick={() => void deleteOpenRouterKey(k.key)} disabled={configBusy}>
+                        Rimuovi
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
               <div className="row gap wrap">
-                <input type="password" className="input grow" placeholder="API key OpenRouter" value={openRouterKeyInput} onChange={(e) => setOpenRouterKeyInput(e.target.value)} />
-                <button className="btn" onClick={() => void saveOpenRouterKey()} disabled={configBusy}>
-                  {hasOpenRouterKey && !openRouterKeyInput ? 'Rimuovi' : 'Salva chiave'}
+                <input type="password" className="input grow" placeholder="Nuova API key OpenRouter" value={openRouterKeyInput} onChange={(e) => setOpenRouterKeyInput(e.target.value)} />
+                <button className="btn" onClick={() => void saveOpenRouterKey()} disabled={configBusy || !openRouterKeyInput.trim()}>
+                  Aggiungi chiave
                 </button>
               </div>
-              <p className="hint">Il piano gratuito può avere un limite di richieste al giorno; ogni blocco selezionato richiede circa una chiamata. Limiti e disponibilità dipendono da OpenRouter.</p>
+              <p className="hint">
+                Ogni chiave consente {OPENROUTER_DAILY_LIMIT} richieste al giorno. Le richieste passano in rotazione alla chiave successiva quando una chiave
+                raggiunge il limite o restituisce un errore; il blocco non viene perso e i blocchi già generati vengono saltati. Il contatore si azzera a
+                mezzanotte UTC (01:00 in Italia d'inverno, 02:00 d'estate). Il conteggio è locale: i limiti reali li applica OpenRouter.
+              </p>
             </div>
           </div>
           {configNotice && <NoticeBox notice={configNotice} />}
@@ -1415,8 +1485,9 @@ function MainApp({ onLock }: { onLock: () => void }) {
             <div><span className="summary-label">Caratteri</span><span className="summary-value">{selectedChars.toLocaleString('it-IT')}</span></div>
             <div><span className="summary-label">Durata stimata</span><span className="summary-value">~{formatDuration(estimateDurationSec(selectedChars))}</span></div>
             {selectedProvider === 'openrouter' && <div><span className="summary-label">Richieste TTS stimate</span><span className="summary-value">{selectedBlockCount}*</span></div>}
+            {selectedProvider === 'openrouter' && <div><span className="summary-label">Richieste residue oggi</span><span className="summary-value">{orRemainingTotal}</span></div>}
           </div>
-          {selectedProvider === 'openrouter' && <p className="hint">* Stima: una richiesta per blocco selezionato; blocchi oltre il limite interno possono richiederne più di una. Il limite gratuito giornaliero è gestito da OpenRouter.</p>}
+          {selectedProvider === 'openrouter' && <p className="hint">* Stima: una richiesta per blocco selezionato (blocchi molto lunghi possono richiederne più di una). Le richieste sono distribuite sulle chiavi salvate, {OPENROUTER_DAILY_LIMIT} al giorno per chiave, con reset a mezzanotte UTC.</p>}
           {budgetChars > 0 && selectedChars > budgetChars && (
             <div className="notice warn" style={{ marginBottom: 14 }}>
               Attenzione: hai selezionato <strong>{selectedChars.toLocaleString('it-IT')}</strong> caratteri ma il budget è <strong>{budgetChars.toLocaleString('it-IT')}</strong>. La generazione può fermarsi quando i crediti finiscono (puoi riprendere dopo).
